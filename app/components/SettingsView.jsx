@@ -2,7 +2,7 @@
 
 import React, { useState, useMemo } from "react";
 import Swal from "sweetalert2";
-import { formatRupiah, PAYMENT_METHODS } from "./utils";
+import { formatRupiah, PAYMENT_METHODS, exportToCSV } from "./utils";
 import { Icons } from "./Icons";
 
 export default function SettingsView({
@@ -20,6 +20,10 @@ export default function SettingsView({
   togglePrivacyMode,
   defaultCategory = "Makanan",
   setDefaultCategory,
+  onSyncDefaultPaymentMethod,
+  categoryBudgets = {},
+  onUpdateCategoryBudgets,
+  cloudSyncConnected = false,
   goals = [],
   billings = [],
 }) {
@@ -27,6 +31,40 @@ export default function SettingsView({
   const [budgetInput, setBudgetInput] = useState(() => {
     return monthlyBudgetLimit ? new Intl.NumberFormat("id-ID").format(monthlyBudgetLimit) : "";
   });
+
+  // State Input Anggaran per Kategori
+  const expenseCategories = useMemo(
+    () => allCategories.filter((c) => c.type === "pengeluaran"),
+    [allCategories]
+  );
+  const [catBudgetName, setCatBudgetName] = useState(() => expenseCategories[0]?.name || "Makanan");
+  const [catBudgetAmount, setCatBudgetAmount] = useState("");
+
+  const handleSaveCategoryBudget = (e) => {
+    e.preventDefault();
+    const num = Number(String(catBudgetAmount).replace(/\D/g, "")) || 0;
+    if (!catBudgetName || num <= 0) {
+      Swal.fire("Nominal Tidak Valid", "Pilih kategori dan masukkan nominal limit lebih dari 0.", "warning");
+      return;
+    }
+    const next = { ...categoryBudgets, [catBudgetName]: num };
+    onUpdateCategoryBudgets?.(next);
+    setCatBudgetAmount("");
+    Swal.fire({
+      toast: true,
+      position: "top-end",
+      icon: "success",
+      title: `Anggaran "${catBudgetName}" disimpan!`,
+      showConfirmButton: false,
+      timer: 1500,
+    });
+  };
+
+  const handleRemoveCategoryBudget = (catName) => {
+    const next = { ...categoryBudgets };
+    delete next[catName];
+    onUpdateCategoryBudgets?.(next);
+  };
 
   // State Tambah Kategori
   const [newCatName, setNewCatName] = useState("");
@@ -121,6 +159,7 @@ export default function SettingsView({
     if (typeof window !== "undefined") {
       localStorage.setItem("dompetku_default_payment_method", val);
     }
+    onSyncDefaultPaymentMethod?.(val);
     Swal.fire({
       toast: true,
       position: "top-end",
@@ -235,7 +274,7 @@ export default function SettingsView({
     });
   };
 
-  // Ekspor Transaksi ke CSV (Excel Ready)
+  // Ekspor Transaksi ke CSV (Excel Ready) dengan Rincian Total
   const handleExportCSV = () => {
     if (!transactions || transactions.length === 0) {
       Swal.fire({
@@ -247,27 +286,7 @@ export default function SettingsView({
       return;
     }
 
-    const headers = ["ID", "Tanggal", "Waktu", "Tipe", "Kategori", "Nominal (Rp)", "Metode Pembayaran", "Catatan"];
-    const rows = transactions.map((t) => [
-      `"${t.id || ""}"`,
-      `"${t.date || ""}"`,
-      `"${t.time || ""}"`,
-      `"${t.type || ""}"`,
-      `"${t.category || ""}"`,
-      t.amount || 0,
-      `"${t.payment_method || "cash"}"`,
-      `"${(t.note || "").replace(/"/g, '""')}"`,
-    ]);
-
-    const csvContent = "\uFEFF" + [headers.join(","), ...rows.map((e) => e.join(","))].join("\n");
-    const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.setAttribute("href", url);
-    link.setAttribute("download", `dompetku_transaksi_${new Date().toISOString().split("T")[0]}.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    exportToCSV(transactions, `dompetku_transaksi_${new Date().toISOString().split("T")[0]}.csv`);
 
     Swal.fire({
       toast: true,
@@ -490,6 +509,73 @@ export default function SettingsView({
                 </div>
               </div>
             )}
+
+            {/* Anggaran per Kategori (Opsional) */}
+            <div className="pt-4 border-t border-slate-100 space-y-3">
+              <div>
+                <h4 className="text-xs font-bold text-slate-800">Anggaran per Kategori (Opsional)</h4>
+                <p className="text-[11px] text-slate-400">
+                  Atur batas pengeluaran spesifik per kategori agar peringatan muncul di Dashboard.
+                </p>
+              </div>
+
+              <form onSubmit={handleSaveCategoryBudget} className="flex flex-wrap items-center gap-2">
+                <select
+                  value={catBudgetName}
+                  onChange={(e) => setCatBudgetName(e.target.value)}
+                  className="flex-1 min-w-[130px] px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-700 focus:outline-none focus:border-emerald-500 cursor-pointer"
+                >
+                  {expenseCategories.map((c, idx) => (
+                    <option key={idx} value={c.name}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+                <div className="relative flex-1 min-w-[140px]">
+                  <span className="absolute left-3 top-1/2 -translate-y-1/2 text-[11px] font-bold text-slate-400">
+                    Rp
+                  </span>
+                  <input
+                    type="text"
+                    placeholder="Contoh: 1.500.000"
+                    value={catBudgetAmount}
+                    onChange={(e) => {
+                      const clean = e.target.value.replace(/\D/g, "");
+                      setCatBudgetAmount(clean ? new Intl.NumberFormat("id-ID").format(clean) : "");
+                    }}
+                    className="w-full pl-8 pr-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 focus:outline-none focus:border-emerald-500 focus:bg-white"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  className="px-4 py-2 bg-slate-800 hover:bg-slate-900 active:scale-95 text-white rounded-full text-xs font-semibold transition cursor-pointer shrink-0"
+                >
+                  Set Limit
+                </button>
+              </form>
+
+              {Object.keys(categoryBudgets).length > 0 && (
+                <div className="flex flex-wrap gap-2 pt-1">
+                  {Object.entries(categoryBudgets).map(([catName, limitVal]) => (
+                    <div
+                      key={catName}
+                      className="inline-flex items-center gap-2 px-3 py-1.5 bg-emerald-50/70 border border-emerald-200/80 rounded-full text-xs"
+                    >
+                      <span className="font-semibold text-slate-700">{catName}:</span>
+                      <span className="font-bold text-emerald-700">{formatRupiah(limitVal, isPrivateMode)}</span>
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveCategoryBudget(catName)}
+                        className="text-slate-400 hover:text-rose-600 font-bold cursor-pointer ml-0.5"
+                        title="Hapus limit kategori"
+                      >
+                        ×
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
 
           {/* Card 2: Kelola Kategori Keuangan (Full Width & Clean) */}
@@ -810,6 +896,26 @@ export default function SettingsView({
                   {user?.email || "Tidak diketahui"}
                 </p>
               </div>
+            </div>
+
+            <div className="p-3 rounded-2xl bg-slate-50 border border-slate-100 flex items-center justify-between gap-2">
+              <div>
+                <span className="text-xs font-bold text-slate-700 block">Status Sinkronisasi Cloud</span>
+                <span className="text-[11px] text-slate-400">
+                  {cloudSyncConnected
+                    ? "Semua data tersinkronisasi otomatis ke Supabase"
+                    : "Mode lokal aktif (jalankan supabase/schema.sql untuk sync penuh)"}
+                </span>
+              </div>
+              <span
+                className={`px-2.5 py-1 rounded-full text-[10px] font-bold shrink-0 ${
+                  cloudSyncConnected
+                    ? "bg-emerald-100 text-emerald-700"
+                    : "bg-amber-100 text-amber-700"
+                }`}
+              >
+                {cloudSyncConnected ? "Cloud Aktif" : "Lokal"}
+              </span>
             </div>
 
             <div className="pt-3 border-t border-slate-100 space-y-3">

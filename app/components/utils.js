@@ -51,28 +51,52 @@ export const parseCleanNumber = (val) => {
 // Export to CSV Function
 export const exportToCSV = (data, filename = "Laporan_Keuangan_DompetKu.csv") => {
   const headers = ["No", "Tanggal", "Jam", "Tipe", "Kategori", "Metode Pembayaran", "Keterangan", "Nominal (Rp)"];
-  
-  const csvRows = [
-    headers.join(","),
-    ...data.map((tx, idx) => {
-      const d = new Date(tx.created_at);
-      const dateStr = d.toLocaleDateString("id-ID", { day: "2-digit", month: "2-digit", year: "numeric" });
-      const timeStr = d.toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit" });
-      const cleanNote = (tx.note || "-").replace(/"/g, '""');
-      const methodLabel = getPaymentMethodInfo(tx.payment_method).label;
-      
-      return [
-        idx + 1,
-        `"${dateStr}"`,
-        `"${timeStr}"`,
-        `"${tx.type}"`,
-        `"${tx.category}"`,
-        `"${methodLabel}"`,
-        `"${cleanNote}"`,
-        Math.round(Number(tx.amount)),
-      ].join(",");
-    }),
+
+  let totalPemasukan = 0;
+  let totalPengeluaran = 0;
+
+  const dataRows = data.map((tx, idx) => {
+    const d = new Date(tx.created_at);
+    const isValidDate = !Number.isNaN(d.getTime());
+    const dateStr = isValidDate
+      ? d.toLocaleDateString("id-ID", { day: "2-digit", month: "2-digit", year: "numeric" })
+      : "-";
+    const timeStr = isValidDate
+      ? d.toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit" })
+      : "-";
+    const cleanNote = (tx.note || "-").replace(/"/g, '""');
+    const methodLabel = getPaymentMethodInfo(tx.payment_method).label;
+    const amount = Math.round(Number(tx.amount)) || 0;
+
+    if (tx.type === "pemasukan") {
+      totalPemasukan += amount;
+    } else {
+      totalPengeluaran += amount;
+    }
+
+    return [
+      idx + 1,
+      `"${dateStr}"`,
+      `"${timeStr}"`,
+      `"${tx.type === "pemasukan" ? "Pemasukan" : "Pengeluaran"}"`,
+      `"${tx.category || "-"}"`,
+      `"${methodLabel}"`,
+      `"${cleanNote}"`,
+      amount,
+    ].join(",");
+  });
+
+  const saldoBersih = totalPemasukan - totalPengeluaran;
+  const summaryRows = [
+    "",
+    ["", "", "", "", "", "", `"RINGKASAN TOTAL"`, ""].join(","),
+    ["", "", "", "", "", "", `"Total Transaksi"`, data.length].join(","),
+    ["", "", "", "", "", "", `"Total Pemasukan (Rp)"`, totalPemasukan].join(","),
+    ["", "", "", "", "", "", `"Total Pengeluaran (Rp)"`, totalPengeluaran].join(","),
+    ["", "", "", "", "", "", `"Saldo Bersih / Selisih (Rp)"`, saldoBersih].join(","),
   ];
+
+  const csvRows = [headers.join(","), ...dataRows, ...summaryRows];
 
   const blob = new Blob(["\uFEFF" + csvRows.join("\n")], { type: "text/csv;charset=utf-8;" });
   const url = URL.createObjectURL(blob);
@@ -82,4 +106,5 @@ export const exportToCSV = (data, filename = "Laporan_Keuangan_DompetKu.csv") =>
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
+  URL.revokeObjectURL(url);
 };

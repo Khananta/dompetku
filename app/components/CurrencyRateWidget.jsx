@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useEffect, useMemo, useCallback } from "react";
+import Image from "next/image";
 import { Icons } from "./Icons";
 import { formatRupiah } from "./utils";
 
@@ -20,12 +21,13 @@ function CountryFlag({ countryCode, alt, className = "w-5 h-3.5" }) {
   }
 
   return (
-    <img
+    <Image
       src={`https://flagcdn.com/w40/${code}.png`}
-      srcSet={`https://flagcdn.com/w80/${code}.png 2x`}
       alt={alt || countryCode}
+      width={20}
+      height={14}
+      unoptimized
       className={`inline-block object-cover rounded-xs shadow-2xs border border-slate-200/60 shrink-0 ${className}`}
-      loading="lazy"
       onError={() => setError(true)}
     />
   );
@@ -200,7 +202,14 @@ export default function CurrencyRateWidget() {
   }, []);
 
   useEffect(() => {
-    fetchRates();
+    let active = true;
+    const timer = setTimeout(() => {
+      if (active) fetchRates();
+    }, 0);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
   }, [fetchRates]);
 
   // Filter Mata Uang: jika ada pencarian maka filter ALL, jika tidak maka default 6 utama

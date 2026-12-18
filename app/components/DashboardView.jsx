@@ -14,9 +14,15 @@ import { formatRupiah, getPaymentMethodInfo } from "./utils";
 import { Icons } from "./Icons";
 import CurrencyRateWidget from "./CurrencyRateWidget";
 
+const MONTH_NAMES = [
+  "Januari", "Februari", "Maret", "April", "Mei", "Juni",
+  "Juli", "Agustus", "September", "Oktober", "November", "Desember"
+];
+
 export default function DashboardView({
   transactions,
   monthlyBudgetLimit,
+  categoryBudgets = {},
   isPrivateMode,
   onOpenAddModal,
   onOpenBulkModal,
@@ -26,14 +32,10 @@ export default function DashboardView({
   goals,
   billings,
 }) {
-  const now = new Date();
+  const [now] = useState(() => new Date());
   const currentYear = now.getFullYear();
   const currentMonth = now.getMonth();
-  const monthNames = [
-    "Januari", "Februari", "Maret", "April", "Mei", "Juni",
-    "Juli", "Agustus", "September", "Oktober", "November", "Desember"
-  ];
-  const currentMonthName = monthNames[currentMonth];
+  const currentMonthName = MONTH_NAMES[currentMonth];
 
   // Format tanggal hari ini (Hari, Tanggal Bulan Tahun)
   const formattedToday = useMemo(() => {
@@ -43,7 +45,7 @@ export default function DashboardView({
       month: "long",
       year: "numeric",
     });
-  }, []);
+  }, [now]);
 
   // Transaksi bulan berjalan
   const currentMonthTransactions = useMemo(() => {
@@ -64,6 +66,33 @@ export default function DashboardView({
       .filter((t) => t.type === "pengeluaran")
       .reduce((sum, t) => sum + Math.round(Number(t.amount)), 0);
   }, [currentMonthTransactions]);
+
+  // Perbandingan Bulan Lalu vs Bulan Ini
+  const prevMonthDate = useMemo(() => new Date(currentYear, currentMonth - 1, 1), [currentYear, currentMonth]);
+  const prevYear = prevMonthDate.getFullYear();
+  const prevMonth = prevMonthDate.getMonth();
+
+  const prevMonthTransactions = useMemo(() => {
+    return transactions.filter((t) => {
+      const d = new Date(t.created_at);
+      return d.getFullYear() === prevYear && d.getMonth() === prevMonth;
+    });
+  }, [transactions, prevYear, prevMonth]);
+
+  const prevMonthIncome = useMemo(() => {
+    return prevMonthTransactions
+      .filter((t) => t.type === "pemasukan")
+      .reduce((sum, t) => sum + Math.round(Number(t.amount)), 0);
+  }, [prevMonthTransactions]);
+
+  const prevMonthExpense = useMemo(() => {
+    return prevMonthTransactions
+      .filter((t) => t.type === "pengeluaran")
+      .reduce((sum, t) => sum + Math.round(Number(t.amount)), 0);
+  }, [prevMonthTransactions]);
+
+  const incomeDeltaPct = prevMonthIncome > 0 ? Math.round(((monthIncome - prevMonthIncome) / prevMonthIncome) * 100) : null;
+  const expenseDeltaPct = prevMonthExpense > 0 ? Math.round(((monthExpense - prevMonthExpense) / prevMonthExpense) * 100) : null;
 
   // Saldo bulan berjalan (uang per bulan)
   const monthBalance = monthIncome - monthExpense;
@@ -108,13 +137,75 @@ export default function DashboardView({
       map[t.category] = (map[t.category] || 0) + Math.round(Number(t.amount));
     });
     return Object.entries(map)
-      .map(([cat, amount]) => ({
-        category: cat,
-        amount,
-        percentage: monthExpense > 0 ? Math.round((amount / monthExpense) * 100) : 0,
-      }))
+      .map(([cat, amount]) => {
+        const limit = Number(categoryBudgets?.[cat]) || 0;
+        const limitPct = limit > 0 ? Math.round((amount / limit) * 100) : null;
+        return {
+          category: cat,
+          amount,
+          percentage: monthExpense > 0 ? Math.round((amount / monthExpense) * 100) : 0,
+          budgetLimit: limit,
+          budgetPct: limitPct,
+        };
+      })
       .sort((a, b) => b.amount - a.amount);
-  }, [currentMonthTransactions, monthExpense]);
+  }, [currentMonthTransactions, monthExpense, categoryBudgets]);
+
+  // Insight Pintar (Perbandingan Bulan Lalu + Peringatan Anggaran Kategori)
+  const smartInsights = useMemo(() => {
+    const list = [];
+
+    // 1. Peringatan kategori melebihi / mendekati limit
+    const overCats = categoryExpenses.filter((c) => c.budgetLimit > 0 && c.budgetPct >= 100);
+    const nearCats = categoryExpenses.filter((c) => c.budgetLimit > 0 && c.budgetPct >= 80 && c.budgetPct < 100);
+
+    if (overCats.length > 0) {
+      list.push({
+        type: "danger",
+        text: `Anggaran ${overCats.map((c) => `${c.category} (${c.budgetPct}%)`).join(", ")} sudah melewati batas bulan ini.`,
+      });
+    } else if (nearCats.length > 0) {
+      list.push({
+        type: "warning",
+        text: `Anggaran ${nearCats.map((c) => `${c.category} (${c.budgetPct}%)`).join(", ")} hampir mencapai batas.`,
+      });
+    }
+
+    // 2. Perbandingan total pengeluaran dengan bulan lalu
+    if (prevMonthExpense > 0 && monthExpense > 0) {
+      const diff = Math.round(((monthExpense - prevMonthExpense) / prevMonthExpense) * 100);
+      if (diff > 5) {
+        list.push({
+          type: "warning",
+          text: `Total pengeluaran bulan ini naik ${diff}% dibanding bulan lalu.`,
+        });
+      } else if (diff < -5) {
+        list.push({
+          type: "success",
+          text: `Bagus! Pengeluaran bulan ini ${Math.abs(diff)}% lebih hemat dibanding bulan lalu.`,
+        });
+      }
+    }
+
+    // 3. Perbandingan kategori terbesar vs bulan lalu
+    if (categoryExpenses.length > 0 && prevMonthTransactions.length > 0) {
+      const topCat = categoryExpenses[0];
+      const prevTopAmt = prevMonthTransactions
+        .filter((t) => t.type === "pengeluaran" && t.category === topCat.category)
+        .reduce((s, t) => s + Math.round(Number(t.amount)), 0);
+      if (prevTopAmt > 0) {
+        const catDiff = Math.round(((topCat.amount - prevTopAmt) / prevTopAmt) * 100);
+        if (Math.abs(catDiff) >= 10) {
+          list.push({
+            type: catDiff > 0 ? "info" : "success",
+            text: `Pengeluaran "${topCat.category}" ${catDiff > 0 ? `naik ${catDiff}%` : `turun ${Math.abs(catDiff)}%`} dibanding bulan lalu.`,
+          });
+        }
+      }
+    }
+
+    return list.slice(0, 2);
+  }, [categoryExpenses, prevMonthExpense, monthExpense, prevMonthTransactions]);
 
   const moneyFlowData = useMemo(() => {
     const data = [];
@@ -122,7 +213,7 @@ export default function DashboardView({
       const d = new Date(currentYear, currentMonth - i, 1);
       const y = d.getFullYear();
       const m = d.getMonth();
-      const label = monthNames[m].substring(0, 3);
+      const label = MONTH_NAMES[m].substring(0, 3);
 
       const mTransactions = transactions.filter((t) => {
         const td = new Date(t.created_at);
@@ -147,7 +238,9 @@ export default function DashboardView({
   }, [transactions, currentYear, currentMonth]);
 
   const recentTransactions = useMemo(() => {
-    return [...transactions].slice(0, 10);
+    return [...transactions]
+      .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
+      .slice(0, 10);
   }, [transactions]);
 
   // Helper pengelompokan tanggal untuk transaksi terbaru
@@ -400,11 +493,22 @@ export default function DashboardView({
             <h2 className="text-2xl font-bold text-slate-900 tracking-tight">
               {formatRupiah(monthIncome, isPrivateMode)}
             </h2>
-            <div className="mt-2 flex items-center gap-1.5 text-[11px] text-slate-500">
-              <span className="text-teal-600 font-semibold">
-                {currentMonthTransactions.filter((t) => t.type === "pemasukan").length} Transaksi
-              </span>
-              <span>masuk bulan ini</span>
+            <div className="mt-2 flex items-center justify-between gap-1.5 text-[11px] text-slate-500">
+              <div className="flex items-center gap-1.5">
+                <span className="text-teal-600 font-semibold">
+                  {currentMonthTransactions.filter((t) => t.type === "pemasukan").length} Transaksi
+                </span>
+                <span>masuk</span>
+              </div>
+              {incomeDeltaPct !== null && (
+                <span
+                  className={`px-1.5 py-0.5 rounded-md font-semibold text-[10px] ${
+                    incomeDeltaPct >= 0 ? "bg-emerald-50 text-emerald-700" : "bg-rose-50 text-rose-600"
+                  }`}
+                >
+                  {incomeDeltaPct >= 0 ? `+${incomeDeltaPct}%` : `${incomeDeltaPct}%`} vs bln lalu
+                </span>
+              )}
             </div>
           </div>
         </div>
@@ -421,15 +525,53 @@ export default function DashboardView({
             <h2 className="text-2xl font-bold text-slate-900 tracking-tight">
               {formatRupiah(monthExpense, isPrivateMode)}
             </h2>
-            <div className="mt-2 flex items-center gap-1.5 text-[11px] text-slate-500">
-              <span className="text-rose-600 font-semibold">
-                {currentMonthTransactions.filter((t) => t.type === "pengeluaran").length} Transaksi
-              </span>
-              <span>keluar bulan ini</span>
+            <div className="mt-2 flex items-center justify-between gap-1.5 text-[11px] text-slate-500">
+              <div className="flex items-center gap-1.5">
+                <span className="text-rose-600 font-semibold">
+                  {currentMonthTransactions.filter((t) => t.type === "pengeluaran").length} Transaksi
+                </span>
+                <span>keluar</span>
+              </div>
+              {expenseDeltaPct !== null && (
+                <span
+                  className={`px-1.5 py-0.5 rounded-md font-semibold text-[10px] ${
+                    expenseDeltaPct <= 0 ? "bg-emerald-50 text-emerald-700" : "bg-rose-50 text-rose-600"
+                  }`}
+                >
+                  {expenseDeltaPct >= 0 ? `+${expenseDeltaPct}%` : `${expenseDeltaPct}%`} vs bln lalu
+                </span>
+              )}
             </div>
           </div>
         </div>
       </div>
+
+      {/* Insight Keuangan Pintar */}
+      {smartInsights.length > 0 && (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          {smartInsights.map((ins, i) => {
+            const styleMap = {
+              danger: "bg-rose-50/90 border-rose-200 text-rose-800",
+              warning: "bg-amber-50/90 border-amber-200 text-amber-800",
+              success: "bg-emerald-50/90 border-emerald-200 text-emerald-800",
+              info: "bg-slate-100/80 border-slate-200 text-slate-700",
+            };
+            return (
+              <div
+                key={i}
+                className={`px-4 py-3 rounded-2xl border text-xs font-medium flex items-center gap-2.5 ${styleMap[ins.type] || styleMap.info}`}
+              >
+                {ins.type === "danger" || ins.type === "warning" ? (
+                  <Icons.AlertCircle className="w-4 h-4 shrink-0" />
+                ) : (
+                  <Icons.TrendingUp className="w-4 h-4 shrink-0" />
+                )}
+                <span>{ins.text}</span>
+              </div>
+            );
+          })}
+        </div>
+      )}
 
       {/* ========================================================
       // 2. MIDDLE CHARTS & ANALYSIS
@@ -574,6 +716,24 @@ export default function DashboardView({
                         style={{ width: `${Math.max(4, cat.percentage)}%` }}
                       />
                     </div>
+                    {cat.budgetLimit > 0 && (
+                      <div className="flex items-center justify-between text-[10px] pt-0.5">
+                        <span className="text-slate-400">
+                          Limit: {formatRupiah(cat.budgetLimit, isPrivateMode)}
+                        </span>
+                        <span
+                          className={`font-bold ${
+                            cat.budgetPct >= 100
+                              ? "text-rose-600"
+                              : cat.budgetPct >= 80
+                              ? "text-amber-600"
+                              : "text-emerald-600"
+                          }`}
+                        >
+                          {cat.budgetPct}% terpakai {cat.budgetPct >= 100 ? "(Melebihi!)" : ""}
+                        </span>
+                      </div>
+                    )}
                   </div>
                 );
               })

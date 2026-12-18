@@ -87,7 +87,14 @@ export default function InvestasiView({ isPrivateMode = false }) {
   }, []);
 
   useEffect(() => {
-    fetchInvestmentData(false);
+    let active = true;
+    const timer = setTimeout(() => {
+      if (active) fetchInvestmentData(false);
+    }, 0);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
   }, [fetchInvestmentData]);
 
   // Gabungkan semua aset untuk tabel trading

@@ -27,7 +27,6 @@ export default function LoginPage() {
     }
 
     // 2. Cek Karakter Kontrol / Null Bytes pada Password
-    // eslint-disable-next-line no-control-regex
     const controlCharsPattern = /[\x00-\x1F\x7F]/;
     if (controlCharsPattern.test(rawPassword) || controlCharsPattern.test(cleanEmail)) {
       throw new Error("CONTROL_CHARS_DETECTED");

@@ -5,6 +5,7 @@ import { motion } from "framer-motion";
 import { formatRupiah, exportToCSV, getPaymentMethodInfo, PAYMENT_METHODS } from "./utils";
 import { Icons } from "./Icons";
 import Swal from "sweetalert2";
+import RecurringModal from "./RecurringModal";
 
 export default function TransactionsView({
   transactions,
@@ -17,7 +18,10 @@ export default function TransactionsView({
   onEditTransaction,
   onDeleteTransaction,
   onDeleteMultipleTransactions,
-  onExportPDF,
+  recurringTransactions = [],
+  onSaveRecurring,
+  onToggleRecurring,
+  onDeleteRecurring,
   user,
 }) {
   // Filter States - default "semua" (Semua Transaksi)
@@ -29,7 +33,7 @@ export default function TransactionsView({
   const [selectedIds, setSelectedIds] = useState([]);
 
   // Date controls
-  const now = new Date();
+  const [now] = useState(() => new Date());
   const yyyy = now.getFullYear();
   const mm = String(now.getMonth() + 1).padStart(2, "0");
   const [selectedMonth, setSelectedMonth] = useState(`${yyyy}-${mm}`);
@@ -38,6 +42,7 @@ export default function TransactionsView({
 
   // Cetak Laporan Modal States
   const [isReportModalOpen, setIsReportModalOpen] = useState(false);
+  const [isRecurringModalOpen, setIsRecurringModalOpen] = useState(false);
   const [isMobileFilterOpen, setIsMobileFilterOpen] = useState(false);
   const [reportFormat, setReportFormat] = useState("pdf"); // "pdf" | "csv"
   const [reportType, setReportType] = useState("semua"); // "semua" | "pengeluaran" | "pemasukan"
@@ -90,7 +95,7 @@ export default function TransactionsView({
       const itemDateStr = new Date(itemDate.getTime() - offset).toISOString().split("T")[0];
 
       if (dateFilterType === "hari-ini") {
-        const todayStr = new Date(Date.now() - offset).toISOString().split("T")[0];
+        const todayStr = new Date(now.getTime() - offset).toISOString().split("T")[0];
         if (itemDateStr !== todayStr) return false;
       } else if (dateFilterType === "bulanan" && selectedMonth) {
         if (itemDateStr.substring(0, 7) !== selectedMonth) return false;
@@ -120,6 +125,7 @@ export default function TransactionsView({
     startDate,
     endDate,
     searchQuery,
+    now,
   ]);
 
   // Ringkasan nominal data terfilter
@@ -249,7 +255,7 @@ export default function TransactionsView({
       const itemDateStr = new Date(itemDate.getTime() - offset).toISOString().split("T")[0];
 
       if (dateFilterType === "hari-ini") {
-        const todayStr = new Date(Date.now() - offset).toISOString().split("T")[0];
+        const todayStr = new Date(now.getTime() - offset).toISOString().split("T")[0];
         if (itemDateStr !== todayStr) return false;
       } else if (dateFilterType === "bulanan" && selectedMonth) {
         if (itemDateStr.substring(0, 7) !== selectedMonth) return false;
@@ -280,7 +286,7 @@ export default function TransactionsView({
         percentage: totalExp > 0 ? Math.round((val.amount / totalForCalc) * 100) : 0,
       }))
       .sort((a, b) => b.amount - a.amount);
-  }, [transactions, paymentMethodFilter, dateFilterType, selectedMonth, startDate, endDate]);
+  }, [transactions, paymentMethodFilter, dateFilterType, selectedMonth, startDate, endDate, now]);
 
   const topCategory = expenseCategoryBreakdown[0] || null;
 
@@ -490,6 +496,69 @@ export default function TransactionsView({
             6: { cellWidth: 32, halign: "right", fontStyle: "bold" },
           },
         });
+
+        // Rincian Total di Akhir Laporan PDF
+        const finalY = doc.lastAutoTable?.finalY ?? 60;
+        const pageHeight = doc.internal.pageSize.getHeight();
+        const summaryBoxHeight = 38;
+        let summaryY = finalY + 8;
+
+        if (summaryY + summaryBoxHeight > pageHeight - 14) {
+          doc.addPage();
+          summaryY = 20;
+        }
+
+        const reportNetTotal = reportIncomeTotal - reportExpenseTotal;
+
+        doc.setFillColor(248, 250, 252);
+        doc.setDrawColor(226, 232, 240);
+        doc.roundedRect(14, summaryY, 182, summaryBoxHeight, 3, 3, "FD");
+
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(9.5);
+        doc.setTextColor(5, 150, 105);
+        doc.text("RINCIAN TOTAL LAPORAN", 20, summaryY + 8);
+
+        doc.setFont("helvetica", "normal");
+        doc.setFontSize(8.5);
+        doc.setTextColor(100, 116, 139);
+        doc.text(`${reportFilteredData.length} Transaksi`, 190, summaryY + 8, { align: "right" });
+
+        doc.setDrawColor(226, 232, 240);
+        doc.line(20, summaryY + 11.5, 190, summaryY + 11.5);
+
+        doc.setFontSize(9);
+        doc.setTextColor(71, 85, 105);
+        doc.text("Total Pemasukan", 20, summaryY + 18);
+        doc.setFont("helvetica", "bold");
+        doc.setTextColor(5, 150, 105);
+        doc.text(`+ ${formatRupiah(reportIncomeTotal)}`, 190, summaryY + 18, { align: "right" });
+
+        doc.setFont("helvetica", "normal");
+        doc.setTextColor(71, 85, 105);
+        doc.text("Total Pengeluaran", 20, summaryY + 24.5);
+        doc.setFont("helvetica", "bold");
+        doc.setTextColor(225, 29, 72);
+        doc.text(`- ${formatRupiah(reportExpenseTotal)}`, 190, summaryY + 24.5, { align: "right" });
+
+        doc.setDrawColor(226, 232, 240);
+        doc.line(20, summaryY + 28, 190, summaryY + 28);
+
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(9.5);
+        doc.setTextColor(15, 23, 42);
+        doc.text("Saldo Bersih (Selisih)", 20, summaryY + 34);
+        if (reportNetTotal >= 0) {
+          doc.setTextColor(5, 150, 105);
+        } else {
+          doc.setTextColor(225, 29, 72);
+        }
+        doc.text(
+          `${reportNetTotal >= 0 ? "+" : "-"} ${formatRupiah(Math.abs(reportNetTotal))}`,
+          190,
+          summaryY + 34,
+          { align: "right" }
+        );
 
         doc.save(`${filename}.pdf`);
         setIsReportModalOpen(false);
@@ -729,6 +798,21 @@ export default function TransactionsView({
             >
               <Icons.Download className="w-3.5 h-3.5 shrink-0" />
               <span>Cetak Laporan</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setIsRecurringModalOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-1.5 bg-slate-100 hover:bg-slate-200 active:scale-95 text-slate-700 text-xs font-semibold rounded-full transition cursor-pointer shrink-0"
+              title="Kelola jadwal transaksi berulang otomatis"
+            >
+              <Icons.Calendar className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+              <span className="hidden sm:inline">Berulang</span>
+              {recurringTransactions.filter((r) => r.is_active !== false).length > 0 && (
+                <span className="px-1.5 py-0.2 rounded-full bg-emerald-600 text-white text-[10px] font-bold">
+                  {recurringTransactions.filter((r) => r.is_active !== false).length}
+                </span>
+              )}
             </button>
 
             {/* Mobile Filter Button: penempatannya di tengah-tengah antara cetak laporan dan pengubah grid, mengisi sisa panjang */}
@@ -1421,21 +1505,36 @@ export default function TransactionsView({
             </div>
 
             {/* Ringkasan Data yang Akan Dicetak */}
-            <div className="p-3 bg-slate-50 rounded-2xl border border-slate-100 flex items-center justify-between text-xs">
+            <div className="p-3 bg-slate-50 rounded-2xl border border-slate-100 flex items-center justify-between text-xs gap-2">
               <div>
                 <span className="text-slate-400">Data Terpilih:</span>
                 <p className="font-bold text-slate-800">{reportFilteredData.length} Transaksi</p>
               </div>
-              <div className="text-right">
-                <span className="text-slate-400">Total Nominal:</span>
-                <p className="font-bold text-slate-800">
-                  {reportType === "pengeluaran"
-                    ? formatRupiah(reportExpenseTotal, isPrivateMode)
-                    : reportType === "pemasukan"
-                    ? formatRupiah(reportIncomeTotal, isPrivateMode)
-                    : `${formatRupiah(reportExpenseTotal + reportIncomeTotal, isPrivateMode)}`}
-                </p>
-              </div>
+              {reportType === "semua" ? (
+                <div className="text-right space-y-0.5">
+                  <div className="flex items-center justify-end gap-2">
+                    <span className="text-[11px] text-slate-400">Masuk:</span>
+                    <span className="font-bold text-emerald-600">
+                      {formatRupiah(reportIncomeTotal, isPrivateMode)}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-end gap-2">
+                    <span className="text-[11px] text-slate-400">Keluar:</span>
+                    <span className="font-bold text-rose-600">
+                      {formatRupiah(reportExpenseTotal, isPrivateMode)}
+                    </span>
+                  </div>
+                </div>
+              ) : (
+                <div className="text-right">
+                  <span className="text-slate-400">Total Nominal:</span>
+                  <p className="font-bold text-slate-800">
+                    {reportType === "pengeluaran"
+                      ? formatRupiah(reportExpenseTotal, isPrivateMode)
+                      : formatRupiah(reportIncomeTotal, isPrivateMode)}
+                  </p>
+                </div>
+              )}
             </div>
 
             {/* Tombol Aksi */}
@@ -1631,6 +1730,27 @@ export default function TransactionsView({
           </div>
         </div>
       )}
+
+      <RecurringModal
+        isOpen={isRecurringModalOpen}
+        onClose={() => setIsRecurringModalOpen(false)}
+        recurringTransactions={recurringTransactions}
+        allCategories={allCategories}
+        isPrivateMode={isPrivateMode}
+        onSave={(item) => {
+          onSaveRecurring?.(item);
+          Swal.fire({
+            toast: true,
+            position: "top-end",
+            icon: "success",
+            title: "Jadwal transaksi berulang ditambahkan!",
+            showConfirmButton: false,
+            timer: 1500,
+          });
+        }}
+        onToggle={(id) => onToggleRecurring?.(id)}
+        onDelete={(id) => onDeleteRecurring?.(id)}
+      />
     </div>
   );
 }

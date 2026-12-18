@@ -54,14 +54,12 @@ export default function SplitBillView({ isPrivateMode, onAddTransactionDirect })
     const sharedPerPerson = members.length > 0 ? Math.round(totalShared / members.length) : 0;
 
     // 2. Subtotal makanan dasar per orang (pesanan pribadi + bagian menu bersama)
-    let totalFoodSubtotal = 0;
     const memberBases = members.map((m) => {
       const personalSum = m.items.reduce(
         (sum, it) => sum + (Number(String(it.price).replace(/\D/g, "")) || 0),
         0
       );
       const combinedSubtotal = personalSum + sharedPerPerson;
-      totalFoodSubtotal += combinedSubtotal;
       return {
         ...m,
         personalSum,
@@ -69,6 +67,7 @@ export default function SplitBillView({ isPrivateMode, onAddTransactionDirect })
         combinedSubtotal,
       };
     });
+    const totalFoodSubtotal = memberBases.reduce((sum, m) => sum + m.combinedSubtotal, 0);
 
     // 3. Kalkulasi Pajak, Service, Diskon, dan Biaya Lain
     let totalTaxCalculated = 0;

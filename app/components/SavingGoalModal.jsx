@@ -6,9 +6,36 @@ import Swal from "sweetalert2";
 import { Icons } from "./Icons";
 
 export default function SavingGoalModal({ isOpen, onClose, onSave, initialData = null }) {
-  const [name, setName] = useState("");
-  const [targetAmount, setTargetAmount] = useState("");
-  const [targetDate, setTargetDate] = useState("");
+  useEffect(() => {
+    if (isOpen) {
+      const originalOverflow = document.body.style.overflow;
+      document.body.style.overflow = "hidden";
+      return () => {
+        document.body.style.overflow = originalOverflow;
+      };
+    }
+  }, [isOpen]);
+
+  if (!isOpen) return null;
+
+  return (
+    <SavingGoalModalContent
+      key={initialData?.id || "new"}
+      onClose={onClose}
+      onSave={onSave}
+      initialData={initialData}
+    />
+  );
+}
+
+function SavingGoalModalContent({ onClose, onSave, initialData }) {
+  const [name, setName] = useState(initialData?.goal_name || "");
+  const [targetAmount, setTargetAmount] = useState(
+    initialData?.target_amount
+      ? new Intl.NumberFormat("id-ID").format(initialData.target_amount)
+      : ""
+  );
+  const [targetDate, setTargetDate] = useState(initialData?.target_date || "");
 
   const quickNominals = [
     { label: "+500rb", value: 500000 },
@@ -24,31 +51,6 @@ export default function SavingGoalModal({ isOpen, onClose, onSave, initialData =
     const nextVal = current + val;
     setTargetAmount(new Intl.NumberFormat("id-ID").format(nextVal));
   };
-
-  useEffect(() => {
-    if (isOpen) {
-      const originalOverflow = document.body.style.overflow;
-      document.body.style.overflow = "hidden";
-      if (initialData) {
-        setName(initialData.goal_name || "");
-        setTargetAmount(
-          initialData.target_amount
-            ? new Intl.NumberFormat("id-ID").format(initialData.target_amount)
-            : ""
-        );
-        setTargetDate(initialData.target_date || "");
-      } else {
-        setName("");
-        setTargetAmount("");
-        setTargetDate("");
-      }
-      return () => {
-        document.body.style.overflow = originalOverflow;
-      };
-    }
-  }, [isOpen, initialData]);
-
-  if (!isOpen) return null;
 
   const handleSubmit = (e) => {
     e.preventDefault();

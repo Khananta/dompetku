@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useCallback } from "react";
 import { useRouter } from "next/navigation";
 import { createClient } from "@/utils/supabase";
 import Swal from "sweetalert2";
@@ -27,10 +27,21 @@ import BillingModal from "./components/BillingModal";
 import CalendarDayModal from "./components/CalendarDayModal";
 
 import { DEFAULT_CATEGORIES, formatRupiah } from "./components/utils";
+import {
+  loadCloudAndMigrate,
+  syncPreferencesToCloud,
+  syncGoalToCloud,
+  deleteGoalFromCloud,
+  syncBillingToCloud,
+  deleteBillingFromCloud,
+  syncRecurringToCloud,
+  deleteRecurringFromCloud,
+  clearAllCloudUserData,
+} from "./components/cloudSync";
 
 export default function Home() {
   const router = useRouter();
-  const supabase = createClient();
+  const supabase = useMemo(() => createClient(), []);
 
   // State User & Loading
   const [user, setUser] = useState(null);
@@ -61,7 +72,10 @@ export default function Home() {
 
   // State Batas Anggaran & Kategori Default
   const [monthlyBudgetLimit, setMonthlyBudgetLimit] = useState("");
+  const [categoryBudgets, setCategoryBudgets] = useState({});
   const [defaultCategory, setDefaultCategory] = useState("Makanan");
+  const [recurringTransactions, setRecurringTransactions] = useState([]);
+  const [cloudSyncConnected, setCloudSyncConnected] = useState(false);
 
   // State Modal Transaksi
   const [isTransactionModalOpen, setIsTransactionModalOpen] = useState(false);
@@ -83,6 +97,9 @@ export default function Home() {
   const [calendarSelectedDay, setCalendarSelectedDay] = useState(null);
   const [isCalendarDayModalOpen, setIsCalendarDayModalOpen] = useState(false);
 
+  const sortTransactionsDesc = (list) =>
+    [...list].sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+
   // ==========================================
   // 1. SET INITIAL DATE & TIME HELPER
   // ==========================================
@@ -98,27 +115,56 @@ export default function Home() {
     }));
   };
 
+  // Fetch Transaksi Supabase
+  const fetchTransactions = useCallback(async (userId) => {
+    try {
+      const { data, error } = await supabase
+        .from("transaksi")
+        .select("*")
+        .eq("user_id", userId)
+        .order("created_at", { ascending: false });
+
+      if (error) throw error;
+
+      let localMethods = {};
+      try {
+        localMethods = JSON.parse(localStorage.getItem("dompetku_tx_payment_methods") || "{}");
+      } catch (e) {}
+
+      const merged = (data || []).map((t) => ({
+        ...t,
+        payment_method: t.payment_method || localMethods[t.id] || "cash",
+      }));
+
+      setTransactions(merged);
+    } catch (error) {
+      console.error("Gagal mengambil transaksi:", error.message);
+    }
+  }, [supabase]);
+
   // Sinkronisasi tab dari URL
   useEffect(() => {
-    if (typeof window !== "undefined") {
-      const params = new URLSearchParams(window.location.search);
-      const tab = params.get("tab");
-      if (
-        [
-          "dashboard",
-          "pengeluaran",
-          "riwayat",
-          "saving-goals",
-          "billing-reminder",
-          "investasi",
-          "financial-calendar",
-          "financial-calculator",
-          "split-bill",
-          "settings",
-        ].includes(tab)
-      ) {
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    const tab = params.get("tab");
+    if (
+      [
+        "dashboard",
+        "pengeluaran",
+        "riwayat",
+        "saving-goals",
+        "billing-reminder",
+        "investasi",
+        "financial-calendar",
+        "financial-calculator",
+        "split-bill",
+        "settings",
+      ].includes(tab)
+    ) {
+      const timer = setTimeout(() => {
         setActiveTab(tab === "riwayat" ? "pengeluaran" : tab);
-      }
+      }, 0);
+      return () => clearTimeout(timer);
     }
   }, []);
 
@@ -133,20 +179,41 @@ export default function Home() {
 
   // Sinkronisasi Mode Privasi
   useEffect(() => {
-    if (typeof window !== "undefined") {
-      const savedPrivacy = localStorage.getItem("dompetku_privacy_mode");
-      if (savedPrivacy) {
-        try {
-          setIsPrivateMode(JSON.parse(savedPrivacy));
-        } catch (e) {}
-      }
+    if (typeof window === "undefined") return;
+    const savedPrivacy = localStorage.getItem("dompetku_privacy_mode");
+    if (savedPrivacy) {
+      try {
+        const parsed = JSON.parse(savedPrivacy);
+        const timer = setTimeout(() => {
+          setIsPrivateMode(parsed);
+        }, 0);
+        return () => clearTimeout(timer);
+      } catch (e) {}
     }
   }, []);
+
+  const syncPrefsNow = useCallback(
+    (overrides = {}) => {
+      if (!user?.id) return;
+      const defaultPaymentMethod =
+        (typeof window !== "undefined" && localStorage.getItem("dompetku_default_payment_method")) || "cash";
+      syncPreferencesToCloud(supabase, user.id, {
+        monthlyBudgetLimit: overrides.monthlyBudgetLimit ?? monthlyBudgetLimit,
+        categoryBudgets: overrides.categoryBudgets ?? categoryBudgets,
+        customCategories: overrides.customCategories ?? customCategories,
+        defaultCategory: overrides.defaultCategory ?? defaultCategory,
+        defaultPaymentMethod: overrides.defaultPaymentMethod ?? defaultPaymentMethod,
+        isPrivateMode: overrides.isPrivateMode ?? isPrivateMode,
+      });
+    },
+    [supabase, user, monthlyBudgetLimit, categoryBudgets, customCategories, defaultCategory, isPrivateMode]
+  );
 
   const togglePrivacyMode = () => {
     setIsPrivateMode((prev) => {
       const next = !prev;
       localStorage.setItem("dompetku_privacy_mode", JSON.stringify(next));
+      syncPrefsNow({ isPrivateMode: next });
       return next;
     });
   };
@@ -167,33 +234,193 @@ export default function Home() {
         setUser(user);
         await fetchTransactions(user.id);
 
+        let localCustomCats = [];
+        let localGoals = [];
+        let localBills = [];
+        let localBudget = "";
+        let localCatBudgets = {};
+        let localDefaultCat = "Makanan";
+        let localRecurring = [];
+        let localDefaultPay = "cash";
+        let localPrivacy = false;
+
         try {
           const savedCustomCats = localStorage.getItem("dompetku_custom_categories");
-          if (savedCustomCats) setCustomCategories(JSON.parse(savedCustomCats));
+          if (savedCustomCats) {
+            localCustomCats = JSON.parse(savedCustomCats);
+            setCustomCategories(localCustomCats);
+          }
 
           const savedGoals = localStorage.getItem("dompetku_saving_goals");
-          if (savedGoals) setGoals(JSON.parse(savedGoals));
+          if (savedGoals) {
+            localGoals = JSON.parse(savedGoals);
+            setGoals(localGoals);
+          }
 
           const savedBills = localStorage.getItem("dompetku_billings");
-          if (savedBills) setBillings(JSON.parse(savedBills));
+          if (savedBills) {
+            localBills = JSON.parse(savedBills);
+            setBillings(localBills);
+          }
 
           const savedBudget = localStorage.getItem("dompetku_budget_limit");
-          if (savedBudget) setMonthlyBudgetLimit(savedBudget);
+          if (savedBudget) {
+            localBudget = savedBudget;
+            setMonthlyBudgetLimit(savedBudget);
+          }
+
+          const savedCatBudgets = localStorage.getItem("dompetku_category_budgets");
+          if (savedCatBudgets) {
+            localCatBudgets = JSON.parse(savedCatBudgets);
+            setCategoryBudgets(localCatBudgets);
+          }
 
           const savedDefaultCat = localStorage.getItem("dompetku_default_category");
           if (savedDefaultCat) {
+            localDefaultCat = savedDefaultCat;
             setDefaultCategory(savedDefaultCat);
             setFormData((prev) => ({ ...prev, category: savedDefaultCat }));
           }
+
+          const savedRecurring = localStorage.getItem("dompetku_recurring_transactions");
+          if (savedRecurring) {
+            localRecurring = JSON.parse(savedRecurring);
+            setRecurringTransactions(localRecurring);
+          }
+
+          localDefaultPay = localStorage.getItem("dompetku_default_payment_method") || "cash";
+          const savedPrivacy = localStorage.getItem("dompetku_privacy_mode");
+          if (savedPrivacy) localPrivacy = JSON.parse(savedPrivacy);
         } catch (e) {
           console.error("Gagal membaca local storage:", e);
         }
 
+        // Sinkronisasi Cloud Supabase (jika tabel tersedia)
+        const { status: cloudStatus, result: cloudResult } = await loadCloudAndMigrate(supabase, user.id, {
+          preferences: {
+            monthlyBudgetLimit: localBudget,
+            categoryBudgets: localCatBudgets,
+            customCategories: localCustomCats,
+            defaultCategory: localDefaultCat,
+            defaultPaymentMethod: localDefaultPay,
+            isPrivateMode: localPrivacy,
+          },
+          goals: localGoals,
+          billings: localBills,
+          recurring: localRecurring,
+        });
+
+        setCloudSyncConnected(cloudStatus.connected);
+
+        if (cloudResult.preferences) {
+          const cp = cloudResult.preferences;
+          setMonthlyBudgetLimit(cp.monthlyBudgetLimit || "");
+          setCategoryBudgets(cp.categoryBudgets || {});
+          setCustomCategories(cp.customCategories || []);
+          setDefaultCategory(cp.defaultCategory || "Makanan");
+          setIsPrivateMode(Boolean(cp.isPrivateMode));
+          localStorage.setItem("dompetku_budget_limit", cp.monthlyBudgetLimit || "");
+          localStorage.setItem("dompetku_category_budgets", JSON.stringify(cp.categoryBudgets || {}));
+          localStorage.setItem("dompetku_custom_categories", JSON.stringify(cp.customCategories || []));
+          localStorage.setItem("dompetku_default_category", cp.defaultCategory || "Makanan");
+          localStorage.setItem("dompetku_default_payment_method", cp.defaultPaymentMethod || "cash");
+          localStorage.setItem("dompetku_privacy_mode", JSON.stringify(Boolean(cp.isPrivateMode)));
+        }
+
+        if (cloudResult.goals) {
+          setGoals(cloudResult.goals);
+          localStorage.setItem("dompetku_saving_goals", JSON.stringify(cloudResult.goals));
+        }
+
+        if (cloudResult.billings) {
+          setBillings(cloudResult.billings);
+          localStorage.setItem("dompetku_billings", JSON.stringify(cloudResult.billings));
+        }
+
+        const activeRecurringList = cloudResult.recurring || localRecurring;
+        if (cloudResult.recurring) {
+          setRecurringTransactions(cloudResult.recurring);
+          localStorage.setItem("dompetku_recurring_transactions", JSON.stringify(cloudResult.recurring));
+        }
+
+        // Proses Transaksi Berulang (Auto-Recurring) jika sudah jatuh tempo
         const now = new Date();
         const offset = now.getTimezoneOffset() * 60000;
+        const todayLocalStr = new Date(now.getTime() - offset).toISOString().split("T")[0];
+
+        if (activeRecurringList.length > 0) {
+          const dueItems = activeRecurringList.filter(
+            (r) => r.is_active !== false && r.next_run_date && r.next_run_date <= todayLocalStr
+          );
+
+          if (dueItems.length > 0) {
+            const payloads = dueItems.map((r) => ({
+              user_id: user.id,
+              type: r.type,
+              amount: Math.round(Number(r.amount)),
+              category: r.category,
+              note: r.note ? `${r.note} (Otomatis)` : `Transaksi Berulang (${r.frequency})`,
+              created_at: new Date(`${r.next_run_date}T09:00:00`).toISOString(),
+            }));
+
+            const { data: insertedRec, error: recInsertErr } = await supabase
+              .from("transaksi")
+              .insert(payloads)
+              .select();
+
+            if (!recInsertErr && insertedRec) {
+              // Simpan payment_method ke localStorage jika ada
+              try {
+                const stored = JSON.parse(localStorage.getItem("dompetku_tx_payment_methods") || "{}");
+                insertedRec.forEach((tx, idx) => {
+                  stored[tx.id] = dueItems[idx]?.payment_method || "cash";
+                });
+                localStorage.setItem("dompetku_tx_payment_methods", JSON.stringify(stored));
+              } catch (e) {}
+
+              const computeNextDate = (dateStr, freq) => {
+                const d = new Date(`${dateStr}T00:00:00`);
+                if (freq === "mingguan") {
+                  d.setDate(d.getDate() + 7);
+                } else {
+                  d.setMonth(d.getMonth() + 1);
+                }
+                const off = d.getTimezoneOffset() * 60000;
+                return new Date(d.getTime() - off).toISOString().split("T")[0];
+              };
+
+              const updatedRecurring = activeRecurringList.map((r) => {
+                if (r.is_active !== false && r.next_run_date && r.next_run_date <= todayLocalStr) {
+                  let nextDate = computeNextDate(r.next_run_date, r.frequency);
+                  while (nextDate <= todayLocalStr) {
+                    nextDate = computeNextDate(nextDate, r.frequency);
+                  }
+                  const updatedItem = { ...r, next_run_date: nextDate };
+                  syncRecurringToCloud(supabase, user.id, updatedItem);
+                  return updatedItem;
+                }
+                return r;
+              });
+
+              setRecurringTransactions(updatedRecurring);
+              localStorage.setItem("dompetku_recurring_transactions", JSON.stringify(updatedRecurring));
+              await fetchTransactions(user.id);
+
+              Swal.fire({
+                toast: true,
+                position: "top-end",
+                icon: "info",
+                title: `${dueItems.length} transaksi berulang otomatis dicatat!`,
+                showConfirmButton: false,
+                timer: 2500,
+              });
+            }
+          }
+        }
+
         setFormData((prev) => ({
           ...prev,
-          date: new Date(now.getTime() - offset).toISOString().split("T")[0],
+          date: todayLocalStr,
           time: now.toTimeString().split(" ")[0].substring(0, 5),
         }));
 
@@ -216,7 +443,7 @@ export default function Home() {
     };
 
     checkUser();
-  }, [router]);
+  }, [router, supabase, fetchTransactions]);
 
   // ==========================================
   // 3. INACTIVITY TIMEOUT 15 MENIT
@@ -253,33 +480,6 @@ export default function Home() {
     };
   }, [user, router, supabase]);
 
-  // Fetch Transaksi Supabase
-  const fetchTransactions = async (userId) => {
-    try {
-      const { data, error } = await supabase
-        .from("transaksi")
-        .select("*")
-        .eq("user_id", userId)
-        .order("created_at", { ascending: false });
-
-      if (error) throw error;
-
-      let localMethods = {};
-      try {
-        localMethods = JSON.parse(localStorage.getItem("dompetku_tx_payment_methods") || "{}");
-      } catch (e) {}
-
-      const merged = (data || []).map((t) => ({
-        ...t,
-        payment_method: t.payment_method || localMethods[t.id] || "cash",
-      }));
-
-      setTransactions(merged);
-    } catch (error) {
-      console.error("Gagal mengambil transaksi:", error.message);
-    }
-  };
-
   // Kategori Gabungan
   const allCategories = useMemo(() => {
     return [...DEFAULT_CATEGORIES, ...customCategories];
@@ -293,10 +493,14 @@ export default function Home() {
     if (!isEditingId && availableCategories.length > 0) {
       const isValid = availableCategories.some((c) => c.name === formData.category);
       if (!isValid) {
-        setFormData((prev) => ({ ...prev, category: availableCategories[0].name }));
+        const nextCategory = availableCategories[0].name;
+        const timer = setTimeout(() => {
+          setFormData((prev) => ({ ...prev, category: nextCategory }));
+        }, 0);
+        return () => clearTimeout(timer);
       }
     }
-  }, [formData.type, availableCategories, isEditingId]);
+  }, [formData.type, formData.category, availableCategories, isEditingId]);
 
   // ==========================================
   // 4. KELOLA KATEGORI: TAMBAH, EDIT, HAPUS (DENGAN VALIDASI PINTAR)
@@ -314,6 +518,7 @@ export default function Home() {
     const updated = [...customCategories, { name, type }];
     setCustomCategories(updated);
     localStorage.setItem("dompetku_custom_categories", JSON.stringify(updated));
+    syncPrefsNow({ customCategories: updated });
 
     Swal.fire({
       toast: true,
@@ -348,6 +553,7 @@ export default function Home() {
     }
     setCustomCategories(updatedCustom);
     localStorage.setItem("dompetku_custom_categories", JSON.stringify(updatedCustom));
+    syncPrefsNow({ customCategories: updatedCustom });
 
     // 3. Update semua transaksi yang menggunakan kategori lama di database Supabase
     try {
@@ -385,6 +591,7 @@ export default function Home() {
     );
     setCustomCategories(updated);
     localStorage.setItem("dompetku_custom_categories", JSON.stringify(updated));
+    syncPrefsNow({ customCategories: updated });
   };
 
   // ==========================================
@@ -450,7 +657,7 @@ export default function Home() {
         } catch (e) {}
 
         const finalItem = { ...updatedItem, payment_method: paymentMethodChosen };
-        setTransactions(transactions.map((t) => (t.id === isEditingId ? finalItem : t)));
+        setTransactions(sortTransactionsDesc(transactions.map((t) => (t.id === isEditingId ? finalItem : t))));
         setIsEditingId(null);
 
         Swal.fire({
@@ -511,7 +718,7 @@ export default function Home() {
         }
 
         const finalItem = { ...insertedItem, payment_method: paymentMethodChosen };
-        setTransactions([finalItem, ...transactions]);
+        setTransactions(sortTransactionsDesc([finalItem, ...transactions]));
 
         Swal.fire({
           toast: true,
@@ -562,7 +769,7 @@ export default function Home() {
         .select();
 
       if (error) throw error;
-      setTransactions([data[0], ...transactions]);
+      setTransactions(sortTransactionsDesc([data[0], ...transactions]));
 
       Swal.fire({
         icon: "success",
@@ -627,6 +834,7 @@ export default function Home() {
             const updatedBillings = billings.filter((b) => b.id !== matchedBill.id);
             setBillings(updatedBillings);
             localStorage.setItem("dompetku_billings", JSON.stringify(updatedBillings));
+            deleteBillingFromCloud(supabase, user?.id, matchedBill.id);
 
             try {
               const linkMap = JSON.parse(localStorage.getItem("dompetku_billing_tx_links") || "{}");
@@ -801,7 +1009,7 @@ export default function Home() {
         payment_method: bulkRows[idx]?.payment_method || "cash",
       }));
 
-      setTransactions([...mergedInserted, ...transactions]);
+      setTransactions(sortTransactionsDesc([...mergedInserted, ...transactions]));
       setIsBulkModalOpen(false);
 
       Swal.fire({
@@ -835,6 +1043,8 @@ export default function Home() {
       );
       setGoals(updated);
       localStorage.setItem("dompetku_saving_goals", JSON.stringify(updated));
+      const editedGoal = updated.find((g) => g.id === goalData.id);
+      if (editedGoal) syncGoalToCloud(supabase, user?.id, editedGoal);
       setIsSavingGoalModalOpen(false);
       setEditingGoal(null);
 
@@ -859,6 +1069,7 @@ export default function Home() {
       const updated = [newGoal, ...goals];
       setGoals(updated);
       localStorage.setItem("dompetku_saving_goals", JSON.stringify(updated));
+      syncGoalToCloud(supabase, user?.id, newGoal);
       setIsSavingGoalModalOpen(false);
 
       Swal.fire({
@@ -897,6 +1108,8 @@ export default function Home() {
     );
     setGoals(updated);
     localStorage.setItem("dompetku_saving_goals", JSON.stringify(updated));
+    const updatedGoal = updated.find((g) => g.id === goal.id);
+    if (updatedGoal) syncGoalToCloud(supabase, user?.id, updatedGoal);
     setIsAddSavingsModalOpen(false);
     setSelectedGoalForSavings(null);
 
@@ -943,6 +1156,8 @@ export default function Home() {
         );
         setGoals(updated);
         localStorage.setItem("dompetku_saving_goals", JSON.stringify(updated));
+        const updatedGoal = updated.find((g) => g.id === goalId);
+        if (updatedGoal) syncGoalToCloud(supabase, user?.id, updatedGoal);
 
         Swal.fire({
           toast: true,
@@ -970,6 +1185,7 @@ export default function Home() {
         const updated = goals.filter((g) => g.id !== id);
         setGoals(updated);
         localStorage.setItem("dompetku_saving_goals", JSON.stringify(updated));
+        deleteGoalFromCloud(supabase, user?.id, id);
       }
     });
   };
@@ -987,6 +1203,7 @@ export default function Home() {
     const updated = [...billings, newBill].sort((a, b) => new Date(a.due_date) - new Date(b.due_date));
     setBillings(updated);
     localStorage.setItem("dompetku_billings", JSON.stringify(updated));
+    syncBillingToCloud(supabase, user?.id, newBill);
     setIsBillingModalOpen(false);
 
     Swal.fire({
@@ -1046,6 +1263,8 @@ export default function Home() {
           );
           setBillings(updated);
           localStorage.setItem("dompetku_billings", JSON.stringify(updated));
+          const updatedBill = updated.find((b) => b.id === bill.id);
+          if (updatedBill) syncBillingToCloud(supabase, user?.id, updatedBill);
 
           // Simpan relasi sinkronisasi ID transaksi dan ID tagihan
           if (insertedTxId) {
@@ -1126,6 +1345,7 @@ export default function Home() {
           const updated = billings.filter((b) => b.id !== id);
           setBillings(updated);
           localStorage.setItem("dompetku_billings", JSON.stringify(updated));
+          deleteBillingFromCloud(supabase, user?.id, id);
 
           Swal.fire({
             toast: true,
@@ -1145,12 +1365,61 @@ export default function Home() {
   };
 
   // ==========================================
+  // 8B. ANGGARAN PER KATEGORI & TRANSAKSI BERULANG
+  // ==========================================
+  const handleUpdateCategoryBudgets = (nextBudgets) => {
+    setCategoryBudgets(nextBudgets);
+    localStorage.setItem("dompetku_category_budgets", JSON.stringify(nextBudgets));
+    syncPrefsNow({ categoryBudgets: nextBudgets });
+  };
+
+  const handleSaveRecurring = (itemData) => {
+    const newItem = {
+      id: itemData.id || (typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : String(Date.now())),
+      user_id: user?.id,
+      type: itemData.type || "pengeluaran",
+      amount: Math.round(Number(itemData.amount)) || 0,
+      category: itemData.category || "Lainnya",
+      payment_method: itemData.payment_method || "cash",
+      note: itemData.note || "",
+      frequency: itemData.frequency || "bulanan",
+      next_run_date: itemData.next_run_date,
+      is_active: itemData.is_active !== false,
+      created_at: itemData.created_at || new Date().toISOString(),
+    };
+    const exists = recurringTransactions.some((r) => r.id === newItem.id);
+    const updated = exists
+      ? recurringTransactions.map((r) => (r.id === newItem.id ? newItem : r))
+      : [newItem, ...recurringTransactions];
+    setRecurringTransactions(updated);
+    localStorage.setItem("dompetku_recurring_transactions", JSON.stringify(updated));
+    syncRecurringToCloud(supabase, user?.id, newItem);
+  };
+
+  const handleToggleRecurring = (id) => {
+    const updated = recurringTransactions.map((r) =>
+      r.id === id ? { ...r, is_active: r.is_active === false } : r
+    );
+    setRecurringTransactions(updated);
+    localStorage.setItem("dompetku_recurring_transactions", JSON.stringify(updated));
+    const target = updated.find((r) => r.id === id);
+    if (target) syncRecurringToCloud(supabase, user?.id, target);
+  };
+
+  const handleDeleteRecurring = (id) => {
+    const updated = recurringTransactions.filter((r) => r.id !== id);
+    setRecurringTransactions(updated);
+    localStorage.setItem("dompetku_recurring_transactions", JSON.stringify(updated));
+    deleteRecurringFromCloud(supabase, user?.id, id);
+  };
+
+  // ==========================================
   // 9. RESET DATA LOKAL & LOGOUT
   // ==========================================
   const handleResetAllData = () => {
     Swal.fire({
       title: "Hapus Data Lokal?",
-      text: "Target tabungan, tagihan, dan batas anggaran di browser ini akan dihapus. Data transaksi di database tetap aman.",
+      text: "Target tabungan, tagihan, transaksi berulang, dan batas anggaran akan dihapus. Data transaksi di database tetap aman.",
       icon: "warning",
       showCancelButton: true,
       confirmButtonColor: "#e11d48",
@@ -1162,11 +1431,16 @@ export default function Home() {
         localStorage.removeItem("dompetku_saving_goals");
         localStorage.removeItem("dompetku_billings");
         localStorage.removeItem("dompetku_budget_limit");
+        localStorage.removeItem("dompetku_category_budgets");
         localStorage.removeItem("dompetku_default_category");
+        localStorage.removeItem("dompetku_recurring_transactions");
         setGoals([]);
         setBillings([]);
         setMonthlyBudgetLimit("");
-        Swal.fire("Berhasil", "Data lokal telah dibersihkan.", "success");
+        setCategoryBudgets({});
+        setRecurringTransactions([]);
+        clearAllCloudUserData(supabase, user?.id);
+        Swal.fire("Berhasil", "Data preferensi & catatan lokal telah dibersihkan.", "success");
       }
     });
   };
@@ -1179,82 +1453,6 @@ export default function Home() {
       sessionStorage.removeItem("welcomed_dompetku");
       router.push("/login");
       router.refresh();
-    }
-  };
-
-  // ==========================================
-  // 10. EKSPOR LAPORAN PDF
-  // ==========================================
-  const handleExportPDF = async () => {
-    try {
-      const { default: jsPDF } = await import("jspdf");
-      const { default: autoTable } = await import("jspdf-autotable");
-
-      const doc = new jsPDF();
-      const displayName = user?.user_metadata?.username || user?.email?.split("@")[0] || "Pengguna";
-
-      doc.setFont("helvetica", "bold");
-      doc.setFontSize(18);
-      doc.setTextColor(5, 150, 105);
-      doc.text("DompetKu", 14, 20);
-
-      doc.setFontSize(10);
-      doc.setTextColor(100, 116, 139);
-      doc.setFont("helvetica", "normal");
-      doc.text("Laporan Catatan Keuangan Pribadi", 14, 25);
-
-      doc.setFont("helvetica", "bold");
-      doc.setTextColor(15, 23, 42);
-      doc.text("Pemilik Akun:", 14, 36);
-      doc.setFont("helvetica", "normal");
-      doc.text(displayName, 45, 36);
-
-      doc.setFont("helvetica", "bold");
-      doc.text("Tanggal Cetak:", 14, 42);
-      doc.setFont("helvetica", "normal");
-      doc.text(new Date().toLocaleDateString("id-ID"), 45, 42);
-
-      doc.setDrawColor(226, 232, 240);
-      doc.line(14, 48, 196, 48);
-
-      const rows = transactions.map((t, idx) => {
-        const d = new Date(t.created_at);
-        return [
-          idx + 1,
-          d.toLocaleDateString("id-ID", { day: "2-digit", month: "short", year: "numeric" }),
-          t.type === "pemasukan" ? "Pemasukan" : "Pengeluaran",
-          t.category,
-          t.note || "-",
-          formatRupiah(t.amount),
-        ];
-      });
-
-      autoTable(doc, {
-        startY: 54,
-        head: [["No", "Tanggal", "Tipe", "Kategori", "Keterangan", "Nominal"]],
-        body: rows,
-        theme: "striped",
-        headStyles: {
-          fillColor: [5, 150, 105],
-          textColor: [255, 255, 255],
-          fontStyle: "bold",
-          fontSize: 9,
-        },
-        bodyStyles: { fontSize: 8.5 },
-      });
-
-      doc.save(`Laporan_Keuangan_DompetKu_${new Date().toISOString().split("T")[0]}.pdf`);
-
-      Swal.fire({
-        toast: true,
-        position: "top-end",
-        icon: "success",
-        title: "Laporan PDF berhasil diunduh!",
-        showConfirmButton: false,
-        timer: 1500,
-      });
-    } catch (err) {
-      Swal.fire("Gagal Ekspor PDF", err.message, "error");
     }
   };
 
@@ -1316,6 +1514,7 @@ export default function Home() {
             <DashboardView
               transactions={transactions}
               monthlyBudgetLimit={monthlyBudgetLimit}
+              categoryBudgets={categoryBudgets}
               isPrivateMode={isPrivateMode}
               onOpenAddModal={() => {
                 setIsEditingId(null);
@@ -1367,7 +1566,10 @@ export default function Home() {
               onEditTransaction={handleStartEdit}
               onDeleteTransaction={handleDeleteTransaction}
               onDeleteMultipleTransactions={handleDeleteMultipleTransactions}
-              onExportPDF={handleExportPDF}
+              recurringTransactions={recurringTransactions}
+              onSaveRecurring={handleSaveRecurring}
+              onToggleRecurring={handleToggleRecurring}
+              onDeleteRecurring={handleDeleteRecurring}
               user={user}
             />
           )}
@@ -1448,7 +1650,13 @@ export default function Home() {
               user={user}
               transactions={transactions}
               monthlyBudgetLimit={monthlyBudgetLimit}
-              setMonthlyBudgetLimit={setMonthlyBudgetLimit}
+              setMonthlyBudgetLimit={(val) => {
+                setMonthlyBudgetLimit(val);
+                syncPrefsNow({ monthlyBudgetLimit: val });
+              }}
+              categoryBudgets={categoryBudgets}
+              onUpdateCategoryBudgets={handleUpdateCategoryBudgets}
+              cloudSyncConnected={cloudSyncConnected}
               customCategories={customCategories}
               allCategories={allCategories}
               onAddCategory={handleAddCategory}
@@ -1458,7 +1666,11 @@ export default function Home() {
               isPrivateMode={isPrivateMode}
               togglePrivacyMode={togglePrivacyMode}
               defaultCategory={defaultCategory}
-              setDefaultCategory={setDefaultCategory}
+              setDefaultCategory={(val) => {
+                setDefaultCategory(val);
+                syncPrefsNow({ defaultCategory: val });
+              }}
+              onSyncDefaultPaymentMethod={(val) => syncPrefsNow({ defaultPaymentMethod: val })}
               goals={goals}
               billings={billings}
             />
